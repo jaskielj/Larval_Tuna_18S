@@ -1,0 +1,1361 @@
+#This is the analysis pipeline associated with "Prey Switching and Niche Partitioning as Trophic Strategies in Equatorial Pacific Larval Tunas, Assessed using 18S rRNA Sequencing", by Jaskiel et al. The initial data processing and OTU table creation steps are taken from https://github.com/rachelwright8/planktonCommunities/blob/master/Complete_analysis.R
+#All sequences associated with this project are available here: [insert link to Sequence Read Archive]
+
+#Getting set up
+```{r}
+#Install Packages
+#install.packages("BiocManager")
+#Install Bioconductor packages using BiocManager
+#BiocManager::install("labdsv")
+#BiocManager::install("dada2")
+#BiocManager::install("phyloseq")
+#BiocManager::install("ShortRead")
+#BiocManager::install("DESeq2")
+#install.packages("tidyverse")
+#install.packages("vegan")
+#install.packages("MCMC.OTU")
+#install.packages("cluster")
+#install.packages("pheatmap")
+#install.packages("DESeq2")
+
+#Load the libraries you need *note, order can matter, and some packages have the same command names so if you have trouble, that's a good first thing to check
+library(labdsv)  #this loads MASS, which conflicts with the "select" function in dplyr(tidyverse). Load tidyverse last.
+library(dada2) #for dada2
+library(ShortRead) #for dada2
+library(phyloseq) #for phyloseq
+library(vegan) #for adonis
+library(MCMC.OTU) #for MCMC.oTU
+library(cluster)
+library(pheatmap) #for heatmaps
+library(DESeq2)
+library(tidyverse) #for data wrangling and ggplot2; load last
+library(ggplot2)
+library(reshape2)
+library(dplyr)
+library(tidyr)
+library(scales)
+```
+
+#Reading in metadata and raw demultiplexed fastq data
+```{r}
+setwd("~/Documents/Chapter 2 Materials")
+#Making sample information table with raw data
+sample_info <- read.delim("18s_sample_data.txt") #Add txt file with sample names, genus, species (if known), year, station, etc.
+#Note: 1 sample (S268-049-TTS-U1) doesn't have a genus assignment. The only other tuna from that shallow tucker was a skipjack, but the deep tucker pulled thunnus
+#Looks like it was actually S268-049-TTD-U1, which corresponds to 268-G273 which actually is listed as an Auxis larva on bams_all_TR, but in dendrogram it's closer to thunnus. Either way, you should omit it at least until you can figure it out
+head(sample_info)
+summary(sample_info$Year)
+
+#Set path to unzipped, renamed fastq files
+path <- "~/Documents/Chapter 2 Materials/RAW_18s_Data/Demultiplexed/250220_Jaskiel_demultiplxed"
+fns <- list.files(path)
+fns
+
+#ShortRead can handle fastq.gz files like these, so no need to unzip before this step
+fastqs <- fns[grepl(".fastq.gz$", fns)]
+fastqs <- sort(fastqs) #Sort ensures forward/reverse reads are in same order
+fnFs <- fastqs[grepl("_R1", fastqs)] #Just the forward read files
+fnRs <- fastqs[grepl("_R2", fastqs)] #Just the reverse read files
+
+#Get sample names, assuming files named as so: SAMPLENAME_XXX.fastq; OTHERWISE MODIFY
+sample.names <- sapply(strsplit(fnFs, "_"), function(x) paste(x[1], x[2], sep = "_"))
+head(sample.names)
+
+#Specify the full path to the fnFs and fnRs
+fnFs <- file.path(path, fnFs)
+fnRs <- file.path(path, fnRs)
+```
+
+#Visualize raw data 
+```{r}
+#First, lets look at quality profile of R1 reads. Plot the first and last 4 samples.
+#This function plots a visual summary of the distribution of quality scores as a function of sequence position for the input fastq file.
+plotQualityProfile(fnFs[c(1:4)])
+plotQualityProfile(fnFs[c(115:118)])
+
+#Then look at quality profile of R2 reads
+plotQualityProfile(fnRs[c(1:4)])
+plotQualityProfile(fnRs[c(115:118)])
+#Where do the base call qualities get lower than ~30? -> 125
+#The reverse reads are significantly worse quality, especially at the end, common in Illumina sequencing.
+#This isn’t too worrisome, DADA2 incorporates quality information into its error model which makes the algorithm more robust, 
+#but trimming as the average qualities crash is still a good idea as long as our reads will still overlap. 
+
+#Recommend trimming where quality profile crashes ~30
+
+#Make directory and filenames for the filtered fastqs
+filt_path <- file.path(path, "trimmed")
+if(!file_test("-d", filt_path)) dir.create(filt_path)
+filtFs <- file.path(filt_path, paste0(sample.names, "_F_filt.fastq.gz"))
+filtRs <- file.path(filt_path, paste0(sample.names, "_R_filt.fastq.gz"))
+
+#Filter and Trim (this takes awhile) 
+out <- filterAndTrim(fnFs, filtFs, fnRs, filtRs, 
+              truncLen=c(130,110),
+              maxN=0, #DADA does not allow Ns
+              maxEE=c(1,1), #allow 1 expected errors, where EE = sum(10^(-Q/10)); more conservative, model converges
+              truncQ=2, #truncate reads at the first instance of a quality score less than or equal to 2
+              rm.phix=TRUE, #remove reads matching phiX genome
+              matchIDs=TRUE, #enforce matching between id-line sequence identifiers of F and R reads
+              compress=TRUE, multithread=TRUE) #On Windows set multithread=FALSE
+head(out)
+tail(out)
+class(out)
+rownames(out) <- sample.names
+summary(out)
+
+#How many reads did we lose?
+out_stats <- as.data.frame(out) %>% mutate(perc_reads_remaining = reads.out/reads.in*100)
+mean(out_stats$perc_reads_remaining) #we lost 20% of the reads (79.78915% remaining)
+sum(out_stats) #18491923 retained
+
+#Save the out file 
+save(sample_info, out, filtFs, filtRs, sample.names, file="outData.RData")
+
+#For DADA2 alaysis
+load("outData.RData")
+setDadaOpt(MAX_CONSIST=30) #increase number of cycles to allow convergence
+#Forward reads
+errF <- learnErrors(filtFs, multithread=TRUE) #106230670 total bases in 817159 reads from 7 samples will be used for learning the error rates.
+#Reverse reads
+errR <- learnErrors(filtRs, multithread=TRUE) #103536290 total bases in 941239 reads from 9 samples will be used for learning the error rates.
+
+#sanity check: visualize estimated error rates
+#error rates should decline with increasing qual score
+#red line is based on definition of quality score alone
+#black line is estimated error rate after convergence
+#dots are observed error rate for each quality score
+
+plotErrors(errF, nominalQ=TRUE)
+plotErrors(errR, nominalQ=TRUE)
+```
+
+#Dereplicate reads
+```{r}
+#Filter out non-existent trimmed files from bad samples that had no reads retained (N = 4)
+valid_files_Fs <- filtFs[file.exists(filtFs)]
+valid_files_Rs <- filtRs[file.exists(filtRs)]
+valid_sample_names_Fs <- sample.names[file.exists(filtFs)]
+valid_sample_names_Rs <- sample.names[file.exists(filtRs)]
+valid_fastqs <- fastqs[file.exists(filtFs)]
+valid_out <- out[rownames(out) %in% valid_sample_names_Fs, ]
+
+filtFs <- filtFs[file.exists(filtFs)]
+filtRs <- filtRs[file.exists(filtRs)]
+derepFs <- derepFastq(filtFs, verbose=TRUE)
+derepRs <- derepFastq(filtRs, verbose=TRUE)
+
+#Name the derep-class objects by the sample names
+names(derepFs) <- valid_sample_names_Fs
+names(derepRs) <- valid_sample_names_Rs
+```
+
+#Infer Sequence Variants 
+```{r}
+#Note: dada can take a long time
+setDadaOpt(BAND_SIZE=16)
+
+#DADA analysis on forward and reverse reads 
+dadaFs <- dada(derepFs, err=errF, multithread=TRUE, BAND_SIZE=16) #used to perform error correction and sequence inference. It uses the dereplicated sequences (which are passed as derepFs) to learn the error model and denoise the data.
+dadaRs <- dada(derepRs, err=errR, multithread=TRUE, BAND_SIZE=16)
+
+dadaFs[[70]]
+dadaRs[[70]]
+head(dadaFs)
+```
+
+#Merge paired reads. Paired reads that do not exactly overlap are removed
+```{r}
+mergers <- mergePairs(dadaFs, derepFs, dadaRs, derepRs, verbose=TRUE)
+
+#Inspect the merger data.frame
+head(mergers[[70]])
+summary((mergers[[70]]))
+
+#We now have a data.frame for each sample with the merged $sequence, its $abundance, and the 
+#indices of the merged $forward and $reverse denoised sequences. Paired reads that did not 
+#exactly overlap were removed by mergePairs.
+```
+
+#Construct sequence table
+```{r}
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab) #114 x 250
+
+#Inspect distribution of sequence lengths
+table(nchar(getSequences(seqtab)))
+plot(table(nchar(getSequences(seqtab))), xlab="BP", ylab="abundance", main="Histogram of sequence lengths")
+
+#130-156 has the most based on histogram of sequence lengths and where there were more (at a fairly conservative length)
+seqtab2 <- seqtab[,nchar(colnames(seqtab)) %in% seq(130 ,156)] 
+table(nchar(getSequences(seqtab2)))
+dim(seqtab2) #114 x 239
+```
+
+#Remove chimeras 
+```{r}
+#The core dada method removes substitution and indel errors, but chimeras can remain. 
+#Fortunately, the accuracy of the sequences after de-noising makes identifying chimeras easier 
+#than it is when dealing with fuzzy OTUs: all sequences which can be exactly reconstructed as 
+#a bimera (two-parent chimera) from more abundant sequences.
+
+seqtab.nochim <- removeBimeraDenovo(seqtab2, method="consensus", multithread=TRUE, verbose=TRUE)
+#Identified 24 bimeras out of 239 input sequences
+dim(seqtab.nochim) #114 x 215
+sum(seqtab.nochim)/sum(seqtab2) #0.9998224
+
+#The fraction of chimeras varies based on factors including experimental procedures and sample complexity, 
+#but can be substantial. Here chimeras make up about 10% of the inferred sequence variants (239 - 215 = 24 => 24/239), 
+#BUT those variants account for only about 0.0002% of the total sequence reads
+#Most of your reads should remain after chimera removal (it is not uncommon for a majority of sequence variants to be removed though)
+```
+
+#Track Read Stats
+```{r}
+getN <- function(x) sum(getUniques(x))
+track <- cbind(valid_out, sapply(dadaFs, getN), sapply(mergers, getN), rowSums(seqtab2), rowSums(seqtab.nochim))
+colnames(track) <- c("input", "filtered", "denoised", "merged", "tabled", "nonchim")
+#rownames(track) <- valid_sample_names_Fs
+head(track)
+tail(track) 
+#write.csv(track,file="final_sequence.csv",row.names=TRUE,quote=FALSE)
+
+#Checking how much was lost over all through out the analysis
+track <- read.csv("final_sequence.csv")
+head(track)
+tracklost <- as.data.frame(track) %>% 
+  mutate(remaining_afterfilter = nonchim/input*100)
+mean(tracklost$remaining_afterfilter)
+#76.4% of reads remain! 
+
+#How much was lost at each step - all looks good 
+tracklostind <- as.data.frame(track) %>% 
+ mutate(remaining_filtered = filtered/input*100) %>% #82.6% retained
+ mutate(remaining_denoised = denoised/filtered*100) %>% #99.3%
+ mutate(remaining_merged = merged/denoised*100) %>% #91.8%
+ mutate(remaining_tabled = tabled/merged*100) %>% #99.998%
+ mutate(remaining_nonchim = nonchim/tabled*100) #99.99%
+#mean(tracklostind$remaining_nonchim, na.rm = TRUE) 
+
+head(tracklost)
+#write.csv(tracklost,file="track_lost.csv",row.names=T,quote=F)
+```
+
+#Assign Taxonomy
+```{r}
+#It is common at this point, especially in 16S/18S/ITS amplicon sequencing, to classify sequence variants taxonomically. 
+#The assignTaxonomy function takes a set of sequences and a training set of taxonomically classified sequences, and outputs 
+#the taxonomic assignments with at least minBoot bootstrap confidence.
+
+#Since the SILVA database is allegedly a bit more suited to microbial eukaryotes, I will try the PR^2
+#however it seems like a good idea to try some others for comparison
+
+taxa <- assignTaxonomy(seqtab.nochim, "pr2_version_5.1.0_SSU_dada2.fasta.gz", 
+                       minBoot=50, multithread=TRUE, tryRC=TRUE)
+colnames(taxa) <- c("Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species")
+
+#bootsrapping confidence of 50 seems standard and it gives you a good balance of species IDs and confidence, but here are a couple other thresholds out of curiosity 
+
+#taxa30 <- assignTaxonomy(seqtab.nochim, "pr2_version_5.1.0_SSU_dada2.fasta.gz", 
+                       #minBoot=30, multithread=TRUE, tryRC=TRUE)
+#colnames(taxa30) <- c("Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species")
+
+#taxa80 <- assignTaxonomy(seqtab.nochim, "pr2_version_5.1.0_SSU_dada2.fasta.gz", 
+                       #minBoot=80, multithread=TRUE, tryRC=TRUE)
+#colnames(taxa80) <- c("Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species")
+
+#taxa5 <- assignTaxonomy(seqtab.nochim, "pr2_version_5.1.0_SSU_dada2.fasta.gz", 
+                       #minBoot=5, multithread=TRUE, tryRC=TRUE)
+#colnames(taxa5) <- c("Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species")
+```
+
+#Making sure rownames agree
+```{r}
+rownames(seqtab.nochim)
+rownames(sample_info)
+
+names(sample_info)[names(sample_info) == "SampleID"] <- "sample"
+
+samples_passing <- rownames(seqtab.nochim)
+sample_info_final <- sample_info[sample_info$sample %in% samples_passing, ]
+sample_info_final <- sample_info_final[match(samples_passing, sample_info_final$sample), ]
+rownames(sample_info_final) <- samples_passing
+```
+
+#Save data before Phyloseq (or load)
+```{r}
+save(sample_info_final, seqtab.nochim, taxa, file = "dada2_output.Rdata")
+
+#load("dada2_output.Rdata")
+```
+
+#Make OTU -> sequence -> taxa table for later
+```{r}
+colnames(seqtab.nochim)[c(1:3)]
+colnames(taxa)[c(1:10)]
+rownames(taxa)[c(1)]
+
+seqtab.trans <- as.data.frame(t(seqtab.nochim))
+head(seqtab.trans)
+```
+
+#Create short OTU IDs
+```{r}
+seqtab.trans$ids <- paste0("OTU", seq(1, length(colnames(seqtab.nochim))))
+ids <-paste0("OTU", seq(1, length(colnames(seqtab.nochim))))
+head(seqtab.trans)
+
+#merge with taxa
+otu_taxa_seq <- merge(seqtab.trans, taxa, by = 0)
+
+#coorelate otu with taxa (removing seq info)
+otu_taxa <- select(otu_taxa_seq, "ids", "Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species")
+#make sure it worked
+head(otu_taxa)
+#write.csv(otu_taxa, file="taxa.csv")
+```
+
+#Construct phyloseq object (straightforward from dada2 outputs)
+```{r}
+rownames(seqtab.nochim)  #From your OTU table
+rownames(sample_info_final)    #From your sample metadata
+#These should match and be in the same order
+
+otu <- otu_table(seqtab.nochim, taxa_are_rows = FALSE)
+sample_names(otu) <- rownames(seqtab.nochim)  #Explicitly set sample names
+
+ps <- phyloseq(otu, 
+               sample_data(sample_info_final), 
+               tax_table(taxa))
+ps
+```
+
+#Let's look at what we have for phyloseq
+```{r}
+otu_table(ps)[1:5, 1:5]
+```
+
+#Change column names from sequence to OTU ID #
+```{r}
+colnames(seqtab.nochim) <- ids
+head(seqtab.nochim)[2,]
+```
+
+#Replace taxa names in the phyloseq object
+```{r}
+taxa_names(ps) <- ids
+
+#Try again...
+otu_table(ps)[1:5, 1:5]
+#Much better! Rows = samples. Columns = OTUs. Abundances (counts) fill the cells.
+```
+
+#What are the sample varaibles in our 'ps' object?
+```{r}
+sample_variables(ps)
+#"Larva", "sample", "BarcodeSequence", "LinkerPrimerSequence", "Plate..", "BarcodePlate..", "Barcode.Well", "Concentration..ng.uL.", "Description", "Genus" "Species", "Year", "Station" 
+
+#taxonomic ranks are "Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species" 
+rank_names(ps)
+
+#How many samples do we have?
+nsamples(ps)
+#114
+```
+
+#What does the taxonomic table look like?
+```{r}
+tax_table(ps)[1:5, 1:9]
+```
+
+#Save
+```{r}
+#Save
+save(sample_info, seqtab.nochim, taxa, ps, otu_taxa, otu_taxa_seq, file="startHere4vegan.Rdata")
+```
+
+#Make pretty OTU table for posting
+```{r}
+head(otu_taxa_seq)
+otu_table_colnames <- colnames(otu_taxa_seq)[!(colnames(otu_taxa_seq) %in% c("Row.names", "ids", "Kingdom", "Supergroup", "Division", "Informal", "Phylum", "Class", "Subclass/Clade", "Genus", "Species"))]
+otu_table <- otu_taxa_seq %>% select(-Row.names) %>% mutate(classification = paste(Kingdom,Supergroup,Division,Informal,Phylum,Class,'Subclass/Clade',Genus,Species,sep="_")) %>%
+  select(ids, classification,all_of(otu_table_colnames))
+head(otu_table)
+#write.table(otu_table, file="counts_with_classification.txt",sep="\t",row.names=F,quote=F)
+```
+
+#Removing outliers and low abundance taxa
+```{r}
+#Prepare data: convert to data frame and add sample column
+alldat <- as.data.frame(seqtab.nochim) %>%
+  tibble::rownames_to_column("sample")
+
+#Apply purgeOutliers
+goods <- purgeOutliers(alldat,
+                       count.columns = 2:ncol(alldat),  #exclude the 'sample' column
+                       sampleZcut = -2.5,
+                       otu.cut = 0.0000001,
+                       zero.cut = 0.01)
+
+#Inspect the cleaned table
+summary(goods)[,1:6]
+head(goods$cdat)
+ncol(goods) -1 #67 retained
+ncol(seqtab.nochim) #215 total OTUs (not necessarily unique taxa)
+
+sum(is.na(goods))  #Check for missing data in the original dataset; all good!
+```
+
+#Creating a log-transfromed normalized dataset for PCoA:
+```{r}
+goods.log <- logLin(data = goods,
+                    count.columns = 2:length(names(goods)))
+
+goods.log$cdat <- goods$cdat
+summary(goods.log)[,1:6]
+```
+
+#Looking at distributions of raw counts vs log transformed data
+```{r}
+#Melt to long format
+raw_long <- melt(goods, id.vars = "cdat")
+
+#Plot raw counts (log-scaled y-axis for visibility, but comment line out to see actual distribution)
+ggplot(raw_long, aes(x = variable, y = value)) +
+  geom_boxplot() +
+  #scale_y_log10() +
+  theme(axis.text.x = element_blank()) +
+  labs(title = "Raw OTU Counts (Log-scaled y-axis)", y = "Counts (log10)", x = "OTUs")
+
+#Melt log-transformed data
+log_long <- melt(goods.log, id.vars = "cdat")
+
+#Plot log-transformed counts (no log-scale needed)
+ggplot(log_long, aes(x = variable, y = value)) +
+  geom_boxplot() +
+  theme(axis.text.x = element_blank()) +
+  labs(title = "Log-Transformed OTU Counts", y = "log(count + 1)", x = "OTUs")
+```
+
+#FLAG: Do not run the stuff below this up til the PCA, if it all works without it go ahead and remove
+#Computing Manhattan distances (sum of all log-fold-changes) and performing PCoA:
+```{r}
+goods.log <- goods.log[ , -68]
+goods.log <- goods.log[complete.cases(goods.log), ]
+goods.dist <- vegdist(goods.log, method = "manhattan", na.rm = TRUE)
+goods.pcoa <- pcoa(goods.dist)
+```
+
+#Extract PCoA coordinates (first two axes)
+```{r}
+pcoa_data <- as.data.frame(goods.pcoa$vectors[, 1:2])
+colnames(pcoa_data) <- c("PC1", "PC2")
+rownames(pcoa_data) <- goods.log$cdat
+
+#Make a PCoA plot
+#Remove samples GC_143 and GC_205 from your metadata dataframe
+sample_info_trimmed <- sample_info_final %>%
+  filter(!sample %in% c("GC_143", "GC_205"))
+#Add sample IDs or metadata to your plot data if needed
+pcoa_data$Genus <- sample_info_trimmed$Genus#Or use sample names if available
+pcoa_data$year <- as.factor(sample_info_trimmed$Year)
+pcoa_data$Station <- as.factor(sample_info_trimmed$Station)
+
+#Plot the PCoA results
+ggplot(pcoa_data, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Genus), size = 3) +  # Use appropriate variable for color (e.g., Site, Time)
+  labs(title = "PCoA of Goods Data (Manhattan Distance)", x = "PC1", y = "PC2") +
+  theme_minimal()
+```
+#FLAG: Remove if you don't keep PCA 
+
+#FLAG: maybe look into taxonomic databases that can handle fish so you can see whether they're eating other fish, conspecifics, or different tuna
+#looks like you'd maybe need to create your own reference database with 18s sequences of tuna from NCBI or similar bc few reference databases contain high res fish, no luck so far
+
+#Removing said OTUs (and other filtering) starting with "goods" which passed the filters above
+```{r}
+otu_cols <- colnames(goods) %>% setdiff("cdat")
+
+excluded_genera <- c("Auxis", "Collozoum", "Dino-Group-I-Clade-4_X", "Stentor", "Blastodinium", "Navicula", 
+                    "Davidiella", "Gephyrocapsa", "Urostipulosphaera")
+
+otu_taxa_filtered <- otu_taxa %>%
+  filter(ids %in% otu_cols) %>%
+  filter(!is.na(Genus) & Genus != "") %>% #keep only rows with non-missing Genus
+  filter(!Genus %in% excluded_genera) %>% #remove unwanted and nonsensical genera
+  arrange(match(ids, otu_cols))
+
+otus_to_keep <- otu_taxa_filtered$ids
+
+goods_filtered <- goods %>%
+  select(cdat, all_of(intersect(otu_cols, otus_to_keep)))
+
+goods_filtered_with_metadata <- merge(goods_filtered, sample_info_final, by.x = "cdat", by.y = "sample", all.x = TRUE) #This now has each sample, the number of sequences of each OTU within each sample, and the sample data as well. This is what you'll use for relative abundance plots
+
+#Make long format and remove 2022
+goods_filtered_with_metadata_long <- goods_filtered_with_metadata %>%
+  gather(key = "OTU", value = "abundance", -cdat, -Year, -Genus, -Species, -Station) %>%
+  mutate(abundance = as.numeric(abundance)) %>%  #Ensure abundance is numeric
+  filter(grepl("^OTU", OTU) & (Year != 2022)) %>%  
+  group_by(cdat, Year, Genus, Species, OTU, Station) %>%
+  summarise(total_abundance = sum(abundance, na.rm = TRUE)) %>%
+  ungroup()
+```
+
+#Shannon and Simpson Diversity
+```{r}
+genera <- as.vector(sample_info_final$Genus)
+species <- as.vector(sample_info_final$Species)
+year <- as.vector(sample_info_final$Year)
+
+sample_info_goods_filtered <- sample_info_final %>%
+  filter(sample %in% goods_filtered$cdat)
+
+goods_filtered_noname <- goods_filtered[,-1]
+rownames(goods_filtered_noname) <- sample_info_goods_filtered$sample
+
+total_reads <- rowSums(goods_filtered_noname)
+
+#Initialize vectors for diversity with NA values
+shannon <- rep(NA_real_, nrow(goods_filtered_noname))
+simpson <- rep(NA_real_, nrow(goods_filtered_noname))
+
+#Calculate diversity only for samples with total reads > 0
+non_empty_idx <- which(total_reads > 0)
+
+#Shannon
+shannon[non_empty_idx] <- diversity(goods_filtered_noname[non_empty_idx, ], "shannon")
+
+#Simpson
+simpson[non_empty_idx] <- diversity(goods_filtered_noname[non_empty_idx, ], "simpson")
+
+#Now create data frames with diversity and metadata
+div_df <- data.frame(
+  Sample = rownames(goods_filtered_noname),
+  Shannon = shannon,
+  Simpson = simpson,
+  TotalReads = total_reads
+)
+
+div_df <- div_df %>%
+  left_join(sample_info_goods_filtered %>% select(sample, Year, Genus, Species),
+            by = c("Sample" = "sample"))
+
+#mean and SE for skipjack
+mean(div_df$Shannon[div_df$Genus == "Katsuwonus"], na.rm = TRUE)
+#0.3850115
+sd(div_df$Shannon[div_df$Genus == "Katsuwonus"], na.rm = TRUE) / sqrt(sum(!is.na(div_df$Shannon[div_df$Genus == "Katsuwonus"])))
+#0.05858679
+#mean and SE for thunnus
+mean(div_df$Shannon[div_df$Genus == "Thunnus"], na.rm = TRUE)
+#0.4631906
+sd(div_df$Shannon[div_df$Genus == "Thunnus"], na.rm = TRUE) / sqrt(sum(!is.na(div_df$Shannon[div_df$Genus == "Thunnus"])))
+#0.1100615
+
+#mean and SE for skipjack
+mean(div_df$Simpson[div_df$Genus == "Katsuwonus"], na.rm = TRUE)
+#0.2305834
+sd(div_df$Simpson[div_df$Genus == "Katsuwonus"], na.rm = TRUE) / sqrt(sum(!is.na(div_df$Simpson[div_df$Genus == "Katsuwonus"])))
+#0.03447854
+#mean and SE for thunnus
+mean(div_df$Simpson[div_df$Genus == "Thunnus"], na.rm = TRUE)
+#0.2817365
+sd(div_df$Simpson[div_df$Genus == "Thunnus"], na.rm = TRUE) / sqrt(sum(!is.na(div_df$Simpson[div_df$Genus == "Thunnus"])))
+#0.06702233
+ 
+ggplot(div_df, aes(x = TotalReads, y = Shannon)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE, color = "blue") +
+  labs(title = "Shannon Diversity vs. Total Reads",
+       x = "Total Reads per Sample",
+       y = "Shannon Diversity") +
+  theme_minimal()
+```
+
+#Plot Shannon and Simpson by year 
+```{r}
+#filtering out 2022 before stats and plotting
+div_df_filtered_year <- subset(div_df, Year != "2022")
+
+#stats for shannon by year
+aovshannon_year <- aov(Shannon~Year, data=div_df_filtered_year)
+summary(aovshannon_year)
+
+par(mfrow=c(2,2))
+plot(aovshannon_year)
+
+#stats for simpson by year 
+aovsimpson_year <- aov(Simpson~Year, data=div_df_filtered_year)
+summary(aovsimpson_year)
+
+par(mfrow=c(2,2))
+plot(aovsimpson_year)
+
+#png("Diversity_Year.png", units = "in", width = 6, height = 5, res = 600)
+par(mfrow=c(1,2))
+boxplot(Shannon~Year,data=div_df_filtered_year, col = c("orange","salmon","green","lightblue","yellow"), 
+        main = "Shannon Diversity (H)", cex.lab = 1, cex.axis = 0.8)
+legend("topright", paste("p =", round(summary(aovshannon_year)[[1]][["Pr(>F)"]][1],3), 
+                            sep = " "), cex=1, bty='n')
+boxplot(Simpson~Year,data=div_df_filtered_year, col = c("orange","salmon","green","lightblue","yellow"),las=1,
+        main = "Simpson Diversity (1-D)", cex.lab = 1, cex.axis = 0.8)
+legend("topright", paste("p =", round(summary(aovsimpson_year)[[1]][["Pr(>F)"]][1],3)), 
+       cex=1, bty='n')
+#dev.off()
+```
+
+#Plot Shannon and Simpson by genus
+```{r}
+#remove individuals with no genus assignment before running stats and plotting
+div_df_filtered_genus <- subset(div_df, Genus != "" & !is.na(Genus))
+
+##stats
+#stats for shannon by genus
+aovshannon_genera <- aov(Shannon~Genus, data=div_df_filtered_genus)
+summary(aovshannon_genera)
+
+#check for normal data distribution of Shannon 
+par(mfrow=c(2,2))
+plot(aovshannon_genera)
+
+#simpson
+#stats for simpson by genus
+aovsimpson_genera <- aov(Simpson~Genus, data=div_df_filtered_genus)
+summary(aovsimpson_genera)
+
+#check for normal data distribution of simpson
+par(mfrow=c(2,2))
+plot(aovsimpson_genera)
+
+#png("Diversity_Genus.png", units = "in", width = 6, height = 5, res = 600)
+par(mfrow=c(1,2))
+boxplot(Shannon~Genus,data=div_df_filtered_genus, col = c("orange","salmon","green","lightblue","yellow"), 
+        main = "Shannon Diversity (H)", cex.lab = 1, cex.axis = 0.8)
+legend("topright", paste("p =", round(summary(aovshannon_genera)[[1]][["Pr(>F)"]][1],3), 
+                            sep = " "), cex=1, bty='n')
+boxplot(Simpson~Genus,data=div_df_filtered_genus, col = c("orange","salmon","green","lightblue","yellow"),las=1,
+        main = "Simpson Diversity (1-D)", cex.lab = 1, cex.axis = 0.8)
+legend("topright", paste("p =", round(summary(aovsimpson_genera)[[1]][["Pr(>F)"]][1],3)), 
+       cex=1, bty='n')
+#dev.off()
+```
+
+#Plot Shannon and Simpson by species
+```{r}
+#remove individuals with no species assignment and thazard larvae before running stats and plotting
+div_df_filtered_species <- subset(div_df, Species != "" & !is.na(Species) & Species !="thazard")
+
+#stats for shannon by species p=0.926
+aovshannon_species <- aov(Shannon~Species, data=div_df_filtered_species)
+summary(aovshannon_species)
+
+par(mfrow=c(2,2))
+plot(aovshannon_species)
+
+#stats for simpson by species p=0.95
+aovsimpson_species <- aov(Simpson~Species, data=div_df_filtered_species)
+summary(aovsimpson_species)
+
+par(mfrow=c(2,2))
+plot(aovsimpson_species)
+
+#png("Diversity_Species.png", units = "in", width = 6, height = 5, res = 600)
+par(mfrow=c(1,2))
+boxplot(Shannon~Species,data=div_df_filtered_species, col = c("orange","salmon","green","lightblue","yellow"), 
+        main = "Shannon Diversity (H)", cex.lab = 1, cex.axis = 0.8)
+legend("topleft", paste("p =", round(summary(aovshannon_species)[[1]][["Pr(>F)"]][1],3), 
+                            sep = " "), cex=1, bty='n')
+boxplot(Simpson~Species,data=div_df_filtered_species, col = c("orange","salmon","green","lightblue","yellow"),las=1,
+        main = "Simpson Diversity (1-D)", cex.lab = 1, cex.axis = 0.8)
+legend("topleft", paste("p =", round(summary(aovsimpson_species)[[1]][["Pr(>F)"]][1],3)), 
+       cex=1, bty='n')
+#dev.off()
+```
+
+#Looking at patterns in guts that were empty vs had prey
+```{r}
+#summarize empty vs full guts:
+table(div_df$TotalReads == 0) 
+#70 with prey, 44 without after filtering and trimming
+
+total_reads <- rowSums(goods_filtered_noname)
+gut_fullness <- ifelse(total_reads > 0, "Full", "Empty")
+gut_summary <- as.data.frame(table(gut_fullness))
+colnames(gut_summary) <- c("GutStatus", "Count")
+
+#png("Gut_fullness.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(gut_summary, aes(x = GutStatus, y = Count, fill = GutStatus)) +
+  geom_bar(stat = "identity") +
+  theme_minimal() +
+  labs(x = "Gut Status",
+       y = "Number of Samples") +
+  scale_fill_manual(values = c("Full" = "steelblue", "Empty" = "tomato")) +
+  theme(legend.position = "none")
+#dev.off()
+
+#Make sure OTU ids in goods_filtered_noname columns match otu_taxa_filtered$ids
+otus_in_data <- colnames(goods_filtered_noname)
+
+#Subset otu_taxa_filtered to only OTUs present in your filtered data
+otu_taxa_sub <- otu_taxa_filtered %>% filter(ids %in% otus_in_data)
+
+#Your abundance data: samples x OTUs
+abundance_df <- goods_filtered_noname
+
+#Convert abundance_df to long format to link OTU abundances to Genus
+long_abund <- abundance_df %>%
+  mutate(Sample = rownames(abundance_df)) %>%
+  gather(key = "OTU", value = "abundance", -Sample)
+
+#Merge to add Genus info
+long_abund_taxa <- long_abund %>%
+  left_join(otu_taxa_sub %>% select(ids, Genus), by = c("OTU" = "ids"))
+
+#Filter out zero abundance observations, since they mean absence
+present_taxa <- long_abund_taxa %>%
+  filter(abundance > 0 & !is.na(Genus) & Genus != "")
+
+#Calculate count of unique genera per sample
+unique_genera_per_sample <- present_taxa %>%
+  group_by(Sample) %>%
+  summarize(UniqueGenera = n_distinct(Genus))
+
+#For samples with zero reads that don't appear, add zero
+all_samples <- data.frame(Sample = rownames(goods_filtered_noname))
+unique_genera_per_sample <- left_join(all_samples, unique_genera_per_sample, by = "Sample")
+unique_genera_per_sample$UniqueGenera[is.na(unique_genera_per_sample$UniqueGenera)] <- 0
+
+#png("Unique_genera_per_sample.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(unique_genera_per_sample, aes(x = UniqueGenera)) +
+  geom_histogram(binwidth = 1, fill = "steelblue", color = "black") +
+  theme_minimal() +
+  labs(x = "Number of Unique Prey Genera",
+       y = "Number of Samples")
+#dev.off()
+```
+
+#Add taxonomy
+```{r}
+#Rename the Genus column to prey_genus to avoid confusion
+otu_taxa_filtered_renamed <- otu_taxa_filtered %>%
+  dplyr::rename(prey_genus = Genus) %>%
+  dplyr::rename(OTU = ids)
+
+#Join using left_join on 'ids' column (adjust if your column names are different)
+goods_filtered_with_metadata_long <- goods_filtered_with_metadata_long %>%
+  left_join(otu_taxa_filtered_renamed %>% select(OTU, prey_genus), by = "OTU") 
+
+#change Appendicularia genus 
+goods_filtered_with_metadata_long <- goods_filtered_with_metadata_long %>%
+  mutate(prey_genus = ifelse(str_starts(prey_genus, "Appendicularia_"),
+                             "Appendicularia",
+                             prey_genus))
+```
+
+#Plot using clean taxonomic labels 
+```{r}
+custom_colors <- c(
+  "#1b9e77", "#d95f02", "#7570b3", "#e7298a", "#66a61e", "#99FF33",
+  "#a6761d", "#666666", "#8dd3c7", "#663333", "#bebada", "#fb8072",
+  "#80b1d3", "#fdb462", "#b3de69", "#fccde5", "#d9d9d9", "#bc80bd",
+  "#ccebc5", "#ffed6f", "#FF6666", "#00CCFF", "#0066CC", "#9999FF"
+)
+
+#Extract unique genus names
+unique_genera <- unique(goods_filtered_with_metadata_long$prey_genus)
+
+#Check number of unique genera
+num_genera <- length(unique_genera)
+num_colors <- length(custom_colors)
+if(num_genera > num_colors){
+  warning(sprintf("Number of genera (%d) exceeds number of colors (%d). Colors will be recycled.", num_genera, num_colors))
+}
+
+#Assign colors
+assigned_colors <- custom_colors[1:num_genera]
+
+#Create named color vector: names = genus, values = colors
+genus_color_map <- setNames(assigned_colors, unique_genera)
+goods_filtered_with_metadata_long$genus_color <- genus_color_map[goods_filtered_with_metadata_long$prey_genus]
+
+#All taxa together by year
+#png("Prey_abundance_all_year.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(goods_filtered_with_metadata_long, aes(x = factor(Year), y = total_abundance, fill = prey_genus)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Year", y = "Total Abundance", fill = "Genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#By Genus
+#png("Prey_abundance_genus.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long, Genus %in% c("Thunnus", "Katsuwonus")), aes(x = factor(Genus), y = total_abundance, fill = prey_genus)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Year", y = "Total Abundance", fill = "Genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#By species
+#png("Prey_abundance_species.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long, Species %in% c("pelamis", "albacares", "obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") + 
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Just Thunnus species
+#png("Prey_abundance_Thunnus.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long, Species %in% c("albacares", "obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") + 
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Just bigeye
+#png("Prey_abundance_bigeye.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long, Species %in% c("obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") + 
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Summarise to Year × Genus × prey_genus totals
+plot_data <- goods_filtered_with_metadata_long %>%
+  filter(Genus %in% c("Thunnus", "Katsuwonus")) %>%
+  group_by(Year, Genus, prey_genus) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Genus = factor(Genus, levels = c("Katsuwonus", "Thunnus"))) %>%
+  complete(Year, Genus, prey_genus, fill = list(total_abundance = 0))
+
+#Paired stacked bars: two bars per year (one for each Genus), prey stacked inside
+#png("Prey_abundance_genus_year.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(plot_data, aes(x = factor(Year),
+                      y = total_abundance,
+                      fill = prey_genus,
+                      group = Genus)) +
+  geom_col(position = position_dodge(width = 0.8)) +
+  labs(x = "Year",
+       y = "Total prey read abundance",
+       fill = "Prey genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8, face = "italic")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+```
+
+#Cleaner version of top 10 taxa from filtered (goods) dataset
+```{r}
+top_taxa_goods <- goods_filtered_with_metadata_long %>%
+  group_by(prey_genus) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE)) %>%
+  arrange(desc(total_abundance)) %>%
+  slice_head(n = 10) %>%
+  pull(prey_genus)
+
+goods_filtered_with_metadata_long_grouped <- goods_filtered_with_metadata_long %>%
+  mutate(prey_genus_grouped = ifelse(prey_genus %in% top_taxa_goods, prey_genus, "Other"))
+
+goods_filtered_with_metadata_long_grouped <- goods_filtered_with_metadata_long_grouped %>%
+  mutate(prey_genus_grouped = factor(prey_genus_grouped, levels = names(genus_color_map)))
+
+#All taxa together by year
+#png("Prey_abundance_filtered_year.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(goods_filtered_with_metadata_long_grouped, aes(x = factor(Year), y = total_abundance, fill = prey_genus_grouped)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Year", y = "Total Abundance", fill = "Genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#By Genus
+#png("Prey_abundance_filtered_Genus.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long_grouped, Genus %in% c("Thunnus", "Katsuwonus")), aes(x = factor(Genus), y = total_abundance, fill = prey_genus_grouped)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Year", y = "Total Abundance", fill = "Genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#By species
+#png("Prey_abundance_filtered_species.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long_grouped, Species %in% c("pelamis", "albacares", "obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus_grouped)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") +  # I changed x label to Species to match
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Just Thunnus
+#png("Prey_abundance_filtered_Thunnus.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long_grouped, Species %in% c("albacares", "obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus_grouped)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") +  # I changed x label to Species to match
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Just bigeye
+#png("Prey_abundance_filtered_bigeye.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(subset(goods_filtered_with_metadata_long_grouped, Species %in% c("obesus")), 
+       aes(x = factor(Species), y = total_abundance, fill = prey_genus_grouped)) +
+  geom_bar(stat = "identity") +
+  labs(x = "Species", y = "Total Abundance", fill = "Genus") +  # I changed x label to Species to match
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6, face = "italic"),
+    legend.key.size = unit(0.4, "cm")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#Genus by year
+plot_data_2 <- goods_filtered_with_metadata_long_grouped %>%
+  filter(Genus %in% c("Thunnus", "Katsuwonus")) %>%
+  group_by(Year, Genus, prey_genus_grouped) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Genus = factor(Genus, levels = c("Katsuwonus", "Thunnus")), Year = factor(Year, levels = sort(unique(Year))),
+    prey_genus_grouped = factor(prey_genus_grouped, levels = sort(unique(goods_filtered_with_metadata_long_grouped$prey_genus_grouped))))%>%
+  complete(Year, Genus, prey_genus_grouped, fill = list(total_abundance = 0))
+
+plot_data_2 <- plot_data_2 %>%
+  filter(!is.na(prey_genus_grouped)) %>%
+  mutate(prey_genus_grouped = droplevels(prey_genus_grouped))
+  
+#FLAG: remove once you confirm it runs
+#old version
+#plot_data_2 <- goods_filtered_with_metadata_long_grouped %>%
+#filter(Genus %in% c("Thunnus", "Katsuwonus")) %>%
+#group_by(Year, Genus, prey_genus_grouped) %>%
+#summarise(total_abundance = sum(total_abundance, na.rm = TRUE), .groups = "drop") %>%
+#mutate(Genus = factor(Genus, levels = c("Katsuwonus", "Thunnus"))) %>%
+#complete(Year, Genus, prey_genus_grouped, fill = list(total_abundance = 0))
+
+#png("Prey_abundance_filtered_genus_year_facet.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(plot_data_2, aes(x = factor(Year),
+                      y = total_abundance,
+                      fill = prey_genus_grouped,
+                      group = Genus)) +
+  geom_col(position = position_dodge(width = 0.9)) +
+  labs(x = "Year",
+       y = "Total prey read abundance",
+       fill = "Prey genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8, face = "italic")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#png("Prey_abundance_filtered_genus_year_facet.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(plot_data_2, aes(x = factor(Year),
+                      y = total_abundance,
+                      fill = prey_genus_grouped,
+                      group = Genus)) +
+  geom_col() +
+  facet_wrap(~Genus) +
+  labs(x = "Year",
+       y = "Total prey read abundance",
+       fill = "Prey genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8, face = "italic")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#FLAG: something doesn't look right in the combined plot, since appendicularia doesn't seem to appear as prominently as in other plots? Same as clausocalanus. Make sure the data handling and plotting are correct
+
+#FLAG: Try plotting as relative read abundance normalized to 100% for a different perspective about the relative importance of dietary items
+
+#Here I'm making a dataframe with the % abundance for each prey genus for each year and larval tuna genus
+prey_summary <- goods_filtered_with_metadata_long_grouped %>%
+  group_by(Year, Genus, prey_genus_grouped) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(Year, Genus) %>%
+  mutate(prey_genus_pct_abundance = (total_abundance / sum(total_abundance)) * 100) %>%
+  ungroup()
+
+prey_summary <- prey_summary %>%
+  mutate(prey_genus_pct_abundance = round(prey_genus_pct_abundance, 2))
+```
+
+#Plot relative abundances of 200-count data
+```{r}
+planktondata <- read.csv("18s_PIPA_200ct_data.csv")
+
+taxa_cols <- setdiff(names(planktondata), c("Station", "Year"))
+sapply(planktondata[taxa_cols], class)
+
+#Convert to numeric, with warnings for NAs
+planktondata[taxa_cols] <- lapply(planktondata[taxa_cols], function(x) as.numeric(as.character(x)))
+
+planktondata <- planktondata %>%
+  filter(rowSums(!is.na(select(., all_of(taxa_cols))) & select(., all_of(taxa_cols)) != "") > 0)
+
+#Reshape data to long format
+planktondata_long <- planktondata %>%
+  pivot_longer(cols = all_of(taxa_cols), names_to = "Taxon", values_to = "Abundance")
+
+class(planktondata_long$Abundance)
+planktondata_long$Abundance <- as.numeric(planktondata_long$Abundance)
+
+#Calculate average abundance per year per taxon
+avg_abundance <- planktondata_long %>%
+  group_by(Year, Taxon) %>%
+  summarise(avg_abundance = mean(Abundance, na.rm = TRUE), .groups = "drop")
+
+#Find top 5 taxa and lump others as "Other"
+top5_other <- avg_abundance %>%
+  group_by(Year) %>%
+  mutate(rank = rank(-avg_abundance, ties.method = "first")) %>%
+  mutate(Taxon_lumped = ifelse(rank <= 5, Taxon, "Other")) %>%
+  group_by(Year, Taxon_lumped) %>%
+  summarise(avg_abundance = sum(avg_abundance, na.rm = TRUE), .groups = 'drop')
+
+top5_other <- top5_other %>%
+  group_by(Year) %>%
+  mutate(norm_abundance = avg_abundance / sum(avg_abundance)) %>%
+  ungroup()
+
+palette_colors <- brewer.pal(8, "Set2")
+
+#png("Top5_PlanktonTaxa_year.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(top5_other, aes(x = "", y = norm_abundance, fill = Taxon_lumped)) +
+  geom_col(width = 1, color = "white") +
+  coord_polar(theta = "y") +
+  facet_wrap(~ Year) +
+  theme_void() +
+  scale_fill_manual(values = palette_colors) +
+  geom_text(aes(label = paste0(round(norm_abundance * 100), "%")),
+            position = position_stack(vjust = 0.5), size = 3) +
+  labs(fill = "Taxon")
+#dev.off()
+
+custom_colors <- c(
+  "Calanoida" = "#8dd3c7",
+  "Chaetognatha" = "#FF9900",
+  "Corycaeus" = "#80b1d3",
+  "Cyclopoida" = "#66a61e",
+  "Euphausiidae" = "#1b9e77",
+  "Foraminifera" = "#fb8072",
+  "Ostracoda" = "#FFFF99",
+  "Other" = "lightgrey"
+)
+
+#Adding labels for percentages, starting by making custom spacing so it appears correctly
+label_pos <- top5_other %>%
+  group_by(Year) %>%
+  arrange(Year, desc(Taxon_lumped)) %>%
+  mutate(
+    cum_sum = cumsum(norm_abundance),
+    label_pos = cum_sum - norm_abundance / 2
+  ) %>%
+  ungroup()
+
+#Add a radius multiplier > 1 to push labels outward
+radius <- 1.2
+
+#png("Top5_PlanktonTaxa_year_percent.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(label_pos, aes(x = factor(1), y = norm_abundance, fill = Taxon_lumped)) +
+  geom_col(color = "white", width = 1) +
+  coord_polar(theta = "y") +
+  facet_wrap(~ Year) +
+  theme_void() +
+  scale_fill_manual(values = custom_colors) +
+  geom_text(aes(y = label_pos, label = paste0(round(norm_abundance * 100), "%")),
+            x = radius,
+            size = 3,
+            inherit.aes = FALSE) +
+  labs(fill = "Taxon")
+#dev.off()
+```
+
+#Setting up for work with selectivity indeces (Chesson's alpha)
+#To do that, you need the "Station" from sample_info_goods_filtered and then match it up with the 200-count station number
+#added station to goods_filtered_with_metadata and downstream, so now just need plankton data
+```{r}
+#harmonize plankton names
+prey_to_plankton <- c(
+  "Meganyctiphanes" = "Euphausiidae",
+  "Nanomia" = "Siphonophorae",
+  "Pegea" = "Salpidae",
+  "Sulculeolaria" = "Siphonophorae",
+  "Appendicularia" = "Appendicularia",
+  "Sapphirina" = "Sapphirina",
+  "Delibus" = "Calanoida",
+  "Clausocalanus" = "Calanoida",
+  "Neocalanus" = "Calanoida",
+  "Oikopleura" = "Appendicularia",
+  "Creseis" = "Pteropoda",
+  "Acrocalanus" = "Calanoida",
+  "Corycaeus" = "Corycaeus",
+  "Thalia" = "Salpidae",
+  "Megalocercus" = "Appendicularia",
+  "Cordagalma" = "Siphonophorae",
+  "Subeucalanus" = "Calanoida",
+  "Liriope" = "Cnidaria",
+  "Pelagia" = "Cnidaria",
+  "Acartia" = "Calanoida",
+  "Vampyrophrya" = "Unknown",
+  "Vargula" = "Ostracoda"
+)
+
+goods_filtered_with_metadata_long_plankton <- goods_filtered_with_metadata_long_grouped %>%
+  mutate(prey_taxa_env = prey_to_plankton[prey_genus])
+```
+
+#Make long tables with relative abundances
+```{r}
+#Convert planktondata to long format
+env_long <- planktondata %>%
+  pivot_longer(cols = -c(Station, Year), names_to = "plankton_taxa", values_to = "count") %>%
+  group_by(Station, Year) %>%
+  mutate(total_count = sum(count, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(rel_abund = count / total_count) %>%
+  mutate(rel_abund = ifelse(is.na(rel_abund) | rel_abund ==0, 1e-3, rel_abund))
+
+#now gut contents
+gut_long <- goods_filtered_with_metadata_long_plankton %>%
+  filter(!is.na(prey_taxa_env)) %>%
+  group_by(cdat, Year, Genus, Species, Station, prey_taxa_env) %>%
+  summarise(total_abundance = sum(total_abundance), .groups = "drop")
+
+#Calculate relative abundance per sample (gut contents) only with guts that had data
+gut_relative <- gut_long %>%
+  group_by(cdat) %>%
+  mutate(total_prey_count = sum(total_abundance, na.rm = TRUE)) %>%
+  filter(total_prey_count > 0) %>%
+  ungroup() %>%
+  mutate(rel_abund = total_abundance / total_prey_count)
+```
+
+#Combine relative abundances from gut and environment into single dataframe, then calculate Chesson's alpha for each individual larva
+```{r}
+#Join gut and environment data to get p_i per sample prey item
+gut_env_joined <- gut_relative %>%
+  left_join(env_long %>% 
+              select(Station, Year, plankton_taxa, rel_abund_env = rel_abund),
+            by = c("Station", "Year", "prey_taxa_env" = "plankton_taxa"))
+
+#replace NAs (note: replacing with 0 causes issues dividing by zero later, so add a small constant) #FLAG: add detail to methods?
+gut_env_joined <- gut_env_joined %>%
+  mutate(rel_abund_env = ifelse(is.na(rel_abund_env), 1e-3, rel_abund_env))
+
+#calculate r/p
+gut_env_joined <- gut_env_joined %>%
+  mutate(r_div_p = rel_abund / rel_abund_env)
+         #r_div_p = ifelse(is.infinite(r_div_p) | is.nan(r_div_p), 0, r_div_p)) #Flag:remove?
+
+#Calculate Chesson's alpha per sample
+chesson_alpha <- gut_env_joined %>%
+  group_by(cdat) %>%
+  mutate(alpha = r_div_p / sum(r_div_p, na.rm = TRUE)) %>%
+  ungroup()
+
+chesson_summary <- chesson_alpha %>%
+  group_by(Genus, Year, prey_taxa_env) %>%
+  summarise(mean_alpha = mean(alpha, na.rm = TRUE),
+            sd_alpha = sd(alpha, na.rm = TRUE),
+            n = n(),
+            .groups = "drop")
+```
+
+#Plotting
+```{r}
+#Finding neutral selection threshold
+prey_taxa_list <- unique(chesson_alpha$prey_taxa_env) #FLAG: does the threshold line need to be calculated separately by genus?
+m <- length(prey_taxa_list)
+selection_threshold <- 1 / m
+
+#Summarize mean alpha per prey taxon
+alpha_summary <- chesson_alpha %>%
+  group_by(Genus, prey_taxa_env) %>%
+  summarise(mean_alpha = mean(alpha, na.rm = TRUE),
+            sd_alpha = sd(alpha, na.rm = TRUE),
+            n = n()) %>%
+  ungroup()
+
+#Basic bar plot with threshold line
+ggplot(alpha_summary, aes(x = reorder(prey_taxa_env, mean_alpha), y = mean_alpha)) +
+  geom_col(fill = "skyblue") +
+  geom_hline(yintercept = selection_threshold, color = "red", linetype = "dashed") +
+  coord_flip() +
+  labs(
+    x = "Prey Taxon",
+    y = "Mean Chesson's Alpha",
+    title = "Selectivity per Prey Taxon",
+    subtitle = paste0("Threshold for no selection (1/m): ", round(selection_threshold, 4))
+  ) +
+  theme_minimal()
+#FLAG: investigate the sample(s) driving siphonophores - it's likely a bunch of sequences from one or a few individuals and not detecting them in the 200-count driving this (so I looked and it is one individual. likewise, there's one with a ton of pteropod sequences if you want to see what results would look like removing that one, but I'm not sure if that's the proper thing to do there)
+
+#By tuna genus
+#png("Chesson_genus.png", units = "in", width = 6, height = 3, res = 600)
+ggplot(subset(alpha_summary, Genus !="" & prey_taxa_env != "Unknown" & prey_taxa_env != "Ostracoda"), aes(x = reorder(prey_taxa_env, mean_alpha), y = mean_alpha)) +
+  geom_col(aes(fill = Genus), position = "dodge") +
+  geom_hline(yintercept = selection_threshold, color = "red", linetype = "dashed") +
+  scale_fill_manual(values = c("orange", "salmon")) +
+  coord_flip() +
+  facet_wrap(~ Genus) +
+  labs(
+    x = "Prey Taxon",
+    y = "Mean Chesson's Alpha"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(face = "italic")
+  )
+#dev.off()
+```
+
+#FLAG: Look into things like Schoener's D index (measure of niche overlap) and others in the literature for additional statistical support for observed trends
+
+#Cleaner version of top 10 taxa from filtered (goods) dataset
+```{r}
+top_taxa_goods <- goods_filtered_with_metadata_long %>%
+  group_by(prey_genus) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE)) %>%
+  arrange(desc(total_abundance)) %>%
+  slice_head(n = 10) %>%
+  pull(prey_genus)
+
+goods_filtered_with_metadata_long_grouped <- goods_filtered_with_metadata_long %>%
+  mutate(prey_genus_grouped = ifelse(prey_genus %in% top_taxa_goods, prey_genus, "Other"))
+
+goods_filtered_with_metadata_long_grouped <- goods_filtered_with_metadata_long_grouped %>%
+  mutate(prey_genus_grouped = factor(prey_genus_grouped, levels = names(genus_color_map)))
+
+#Genus by year
+plot_data_2 <- goods_filtered_with_metadata_long_grouped %>%
+  filter(Genus %in% c("Thunnus", "Katsuwonus")) %>%
+  group_by(Year, Genus, prey_genus_grouped) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Genus = factor(Genus, levels = c("Katsuwonus", "Thunnus")), Year = factor(Year, levels = sort(unique(Year))),
+    prey_genus_grouped = factor(prey_genus_grouped, levels = sort(unique(goods_filtered_with_metadata_long_grouped$prey_genus_grouped))))%>%
+  complete(Year, Genus, prey_genus_grouped, fill = list(total_abundance = 0))
+
+plot_data_2 <- plot_data_2 %>%
+  filter(!is.na(prey_genus_grouped)) %>%
+  mutate(prey_genus_grouped = droplevels(prey_genus_grouped))
+
+#png("Prey_abundance_filtered_genus_year_facet.png", units = "in", width = 6, height = 5, res = 600)
+ggplot(plot_data_2, aes(x = factor(Year),
+                      y = total_abundance,
+                      fill = prey_genus_grouped,
+                      group = Genus)) +
+  geom_col() +
+  facet_wrap(~Genus) +
+  labs(x = "Year",
+       y = "Total prey read abundance",
+       fill = "Prey genus") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8, face = "italic")
+  ) +
+  scale_fill_manual(values = genus_color_map)
+#dev.off()
+
+#FLAG: Try plotting as relative read abundance normalized to 100% for a different perspective about the relative importance of dietary items?
+#Here I'm making a dataframe with the % abundance for each prey genus for each year and larval tuna genus
+prey_summary <- goods_filtered_with_metadata_long_grouped %>%
+  group_by(Year, Genus, prey_genus_grouped) %>%
+  summarise(total_abundance = sum(total_abundance, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(Year, Genus) %>%
+  mutate(prey_genus_pct_abundance = (total_abundance / sum(total_abundance)) * 100) %>%
+  ungroup()
+
+prey_summary <- prey_summary %>%
+  mutate(prey_genus_pct_abundance = round(prey_genus_pct_abundance, 2))
+```
